@@ -70,6 +70,14 @@ export function createApp(opts: HttpOptions): express.Express {
     }
   };
 
+  app.use((req, res, next) => {
+    const p = rawPath(req);
+    const known = /^\/(mcp\/?|healthz|register|authorize|token|revoke|oauth\/approve|\.well-known\/[a-z-]+(\/mcp)?)$/;
+    const shown = known.test(p) ? p : "/<other>";
+    res.on("finish", () => log(`access ${req.method} ${shown} ${res.statusCode} ua=${JSON.stringify(req.headers["user-agent"] ?? "")}`));
+    next();
+  });
+
   app.get("/healthz", (_req, res) => {
     res.type("text/plain").send("ok\n");
   });
@@ -78,6 +86,10 @@ export function createApp(opts: HttpOptions): express.Express {
     const { publicUrl, provider } = opts.oauth;
     const resourceUrl = new URL("/mcp", publicUrl);
     app.use(mcpAuthRouter({ provider, issuerUrl: publicUrl, resourceServerUrl: resourceUrl, scopesSupported: [SCOPE], resourceName: "Rex MCP" }));
+    // Some clients look for the resource metadata at the root path before (or instead of) the path-suffixed one.
+    app.get("/.well-known/oauth-protected-resource", (_req, res) => {
+      res.set("access-control-allow-origin", "*").json({ resource: resourceUrl.href, authorization_servers: [publicUrl.href], scopes_supported: [SCOPE], resource_name: "Rex MCP" });
+    });
     app.post("/oauth/approve", express.urlencoded({ extended: false, limit: "8kb" }), (req, res, next) => {
       provider.handleApproval(req, res).catch(next);
     });
