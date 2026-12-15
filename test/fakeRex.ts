@@ -49,6 +49,8 @@ export interface FakeBlock {
   input: unknown[];
   headBytes: number;
   tooLargeAbove?: number;
+  /** The foreground process id. The shell that the pane started is always pid 100. */
+  fgPid: number;
 }
 
 export interface FakeWindow {
@@ -94,6 +96,9 @@ export class FakeRex {
   private rules: ErrorRule[] = [];
   private blobs = new Map<number, string>();
   private nextBlob = 1;
+  /** Event subscriptions per connection: attach_all "all", attach_all "session", and session.attach. */
+  private subs = new Map<WebSocket, { all: boolean; sessionScope: boolean; sessions: Set<string> }>();
+  private seq = 0;
 
   static async start(): Promise<FakeRex> {
     const fake = new FakeRex();
@@ -122,6 +127,7 @@ export class FakeRex {
   }
 
   reset(): void {
+    this.subs.clear();
     this.sessions = [];
     this.requests = [];
     this.rules = [];
@@ -162,6 +168,52 @@ export class FakeRex {
     return s;
   }
 
+  /** How many connections receive block events for this session. */
+  blockSubscribers(sessionId: string): number {
+    let n = 0;
+    for (const [ws, sub] of this.subs) if (this.sockets.has(ws) && (sub.all || sub.sessions.has(sessionId))) n++;
+    return n;
+  }
+
+  /** Send a session event to the connections that follow it, as the Rex server does. */
+  emit(sessionId: string, event: { type: string; payload: unknown }): void {
+    const msg = JSON.stringify({ type: "event", seq: ++this.seq, payload: { type: "session_event", payload: { session_id: sessionId, event } } });
+    for (const [ws, sub] of this.subs) {
+      if (!this.sockets.has(ws)) continue;
+      const block = event.type === "block_event";
+      if (sub.all || sub.sessions.has(sessionId) || (sub.sessionScope && !block)) ws.send(msg);
+    }
+  }
+
+  private sessionOf(blockId: string): string {
+    for (const s of this.sessions) for (const w of s.windows) for (const b of w.blocks) if (b.block_id === blockId) return s.session_id;
+    throw new Error(`no fake block ${blockId}`);
+  }
+
+  /** Set a block's status record (replacing the one with the same id) and send program_status_changed. */
+  setStatus(blockId: string, record: Record<string, unknown>): void {
+    const b = this.block(blockId);
+    const id = (record.id as string | undefined) ?? "";
+    const rec = { updated_at: new Date(Date.now() + this.seq).toISOString(), ...record };
+    b.records = [...b.records.filter((r) => ((r.id as string | undefined) ?? "") !== id), rec];
+    this.emit(this.sessionOf(blockId), {
+      type: "block_event",
+      payload: { block_id: blockId, creator_name: b.creator_name, name: "program_status_changed", payload: { id, record: rec, reason: "report" } },
+    });
+  }
+
+  /** Change a block's foreground process and send process_changed. pid 100 is the pane's shell. */
+  setForeground(blockId: string, fg: { name: string; pid: number }): void {
+    const b = this.block(blockId);
+    b.name = fg.name;
+    b.argv0 = fg.name;
+    b.fgPid = fg.pid;
+    this.emit(this.sessionOf(blockId), {
+      type: "block_event",
+      payload: { block_id: blockId, creator_name: b.creator_name, name: "process_changed", payload: { foreground: { pid: fg.pid, name: fg.name } } },
+    });
+  }
+
   block(blockId: string): FakeBlock {
     for (const s of this.sessions) for (const w of s.windows) for (const b of w.blocks) if (b.block_id === blockId) return b;
     throw new Error(`no fake block ${blockId}`);
@@ -185,6 +237,7 @@ export class FakeRex {
       input: [],
       headBytes: seed.headBytes ?? 0,
       tooLargeAbove: seed.tooLargeAbove,
+      fgPid: 100,
     };
   }
 
@@ -238,7 +291,7 @@ export class FakeRex {
       return;
     }
     try {
-      const result = this.handle(m.method, payload);
+      const result = this.handle(m.method, payload, ws);
       ws.send(JSON.stringify({ type: "response", id: m.id, seq: 0, payload: result }));
     } catch (e) {
       const code = e instanceof FakeError ? e.code : "internal";
@@ -273,10 +326,23 @@ export class FakeRex {
     return this.makeBlock({ label: spec.label, flavor: spec.flavor, cwd: options.cwd });
   }
 
-  private handle(method: string, p: any): unknown {
+  private sub(ws: WebSocket) {
+    let sub = this.subs.get(ws);
+    if (!sub) this.subs.set(ws, (sub = { all: false, sessionScope: false, sessions: new Set() }));
+    return sub;
+  }
+
+  private handle(method: string, p: any, ws: WebSocket): unknown {
     switch (method) {
       case "session.attach_all":
-        return {};
+        if (p.event_scope === "all") this.sub(ws).all = true;
+        else this.sub(ws).sessionScope = true;
+        return { sessions: this.sessions.map((s) => ({ session_id: s.session_id, label: s.label })) };
+      case "session.attach": {
+        const s = this.findSession(p.session_id);
+        this.sub(ws).sessions.add(s.session_id);
+        return { client_id: "client:fake", view: this.view(s) };
+      }
       case "server.version":
         return { version: "9.9.9-fake" };
       case "session.list":
@@ -326,6 +392,7 @@ export class FakeRex {
         window.blocks = window.blocks.filter((b) => b !== block);
         if (window.focused_block_id === block.block_id) window.focused_block_id = window.blocks[0]?.block_id ?? null;
         if (window.blocks.length === 0) s.windows = s.windows.filter((w) => w !== window);
+        this.emit(s.session_id, { type: "block_closed", payload: { block_id: block.block_id } });
         return {};
       }
       case "session.set_label":
@@ -359,7 +426,9 @@ export class FakeRex {
         return { title: block.title };
       case "process":
         return {
-          foreground: { name: block.name, argv0: block.argv0, script: block.script, cwd: block.cwd },
+          foreground: { pid: block.fgPid, name: block.name, argv0: block.argv0, script: block.script, cwd: block.cwd },
+          // As on macOS, the pane's own program is login, and the shell under it is pid 100.
+          child: { pid: 99, name: "login", argv0: "login", cwd: block.cwd },
           last_exit: block.lastExit,
         };
       case "format": {

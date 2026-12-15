@@ -144,6 +144,22 @@ describe("startHttp", () => {
     await client.close();
   });
 
+  it("serves wait_for_status, wait_for_any and read_pane all=true through the MCP client", async () => {
+    const client = await connect(`${base}/${TOKEN}/mcp`);
+    const names = (await client.listTools()).tools.map((t) => t.name);
+    expect(names).toEqual(expect.arrayContaining(["wait_for_status", "wait_for_any"]));
+    const w = JSON.parse(textOf(await client.callTool({ name: "wait_for_status", arguments: { server: "fake", session: "alpha", pane: 1, lines: 0 } })));
+    expect(w).toMatchObject({ outcome: "already", state: "blocked" });
+    const any = JSON.parse(textOf(await client.callTool({ name: "wait_for_any", arguments: { server: "fake", session: "alpha", include_current: true, lines: 0 } })));
+    expect(any).toMatchObject({ outcome: "already", state: "blocked", target: { pane: "1" } });
+    const tooLong = await client.callTool({ name: "wait_for_status", arguments: { server: "fake", session: "alpha", timeout_seconds: 301 } });
+    expect(tooLong.isError).toBe(true);
+    fake.session("alpha").windows[0]!.blocks[1]!.screen = "a\nb\nc\n";
+    const all = JSON.parse(textOf(await client.callTool({ name: "read_pane", arguments: { server: "fake", session: "alpha", pane: 2, all: true } })));
+    expect(all).toMatchObject({ text: "a\nb\nc", start_line: 1, end_line: 3, total_lines: 3 });
+    await client.close();
+  });
+
   it("reads a pane through the MCP client", async () => {
     fake.session("alpha").windows[0]!.blocks[0]!.screen = "hello\nworld\n";
     const client = await connect(`${base}/${TOKEN}/mcp`);

@@ -60,7 +60,7 @@ async function main() {
   process.on("SIGTERM", shutdown);
 
   if (cmd === "stdio") {
-    await createMcpServer(rex).connect(new StdioServerTransport());
+    await createMcpServer(rex, { waitMaxSeconds: cfg.waitMaxSeconds }).connect(new StdioServerTransport());
     return;
   }
 
@@ -71,7 +71,7 @@ async function main() {
   const oauth = cfg.publicUrl
     ? { publicUrl: cfg.publicUrl, provider: new OwnerOAuthProvider({ ownerSecret: cfg.ownerSecret!, statePath: join(cfg.stateDir, "oauth.json"), staticToken: cfg.token }) }
     : undefined;
-  await startHttp({ token: cfg.token, host: cfg.host, port: cfg.port, makeServer: () => createMcpServer(rex), oauth, trustProxy: cfg.trustProxy });
+  await startHttp({ token: cfg.token, host: cfg.host, port: cfg.port, makeServer: () => createMcpServer(rex, { waitMaxSeconds: cfg.waitMaxSeconds }), oauth, trustProxy: cfg.trustProxy });
   const servers = cfg.servers.map((s) => s.name).join(", ") || "none";
   const auth = [oauth ? `OAuth at ${cfg.publicUrl!.origin}/mcp` : "", cfg.token ? "static token" : ""].filter(Boolean).join(" + ");
   console.error(`rex-mcp listens on http://${cfg.host}:${cfg.port} (auth: ${auth}; servers: ${servers}; tailscale discovery: ${cfg.discoverTailscale ? "on" : "off"})`);

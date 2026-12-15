@@ -56,6 +56,7 @@ interface StatusRecord {
 }
 
 interface ProcInfo {
+  pid?: number;
   name?: string;
   argv0?: string;
   script?: string;
@@ -90,6 +91,8 @@ export interface PaneInfo {
   progress?: number;
   updated_at?: string;
   exited?: string;
+  launched?: string;
+  attention?: "launch_ended";
   focused?: boolean;
   floating?: boolean;
   error?: string;
@@ -136,7 +139,7 @@ function maxState(states: ActivityState[]): ActivityState {
   return best;
 }
 
-function matchById(id: string, ref: string): boolean {
+export function matchById(id: string, ref: string): boolean {
   if (id === ref) return true;
   const bare = id.replace(/^[a-z_]+:/, "");
   if (bare === ref) return true;
@@ -230,11 +233,44 @@ export interface InputOptions {
   delayMs?: number;
 }
 
+/** The most launches that RexService remembers. The oldest are forgotten first. */
+const MAX_LAUNCHES = 1000;
+const SCROLLBACK_PAGE_BYTES = 200_000;
+const SCROLLBACK_MAX_PAGE_BYTES = 1_000_000;
+const SCROLLBACK_MAX_BYTES = 80 << 20;
+/** A launched command counts as ended only this long after it was typed, so the shell has time to start it. */
+export let LAUNCH_GRACE_MS = 5000;
+export function setLaunchGraceMs(ms: number) {
+  LAUNCH_GRACE_MS = ms;
+}
+
+export interface Launch {
+  command: string;
+  at: string;
+  /** The foreground process before the command was typed: the shell at its prompt. */
+  shellPid?: number;
+}
+
 export class RexService {
-  private readonly pool: ServerPool;
+  readonly pool: ServerPool;
+  /**
+   * Commands that this process typed into new panes, by block id. Kept in memory only, so a
+   * restart forgets them. They let the overview flag a pane whose launched command has ended.
+   */
+  private readonly launches = new Map<string, Launch>();
 
   constructor(pool: ServerPool) {
     this.pool = pool;
+  }
+
+  launchOf(blockId: string): Launch | undefined {
+    return this.launches.get(blockId);
+  }
+
+  /** Milliseconds until a launch in this pane can count as ended, or 0 if it already can or there is none. */
+  launchGraceLeft(blockId: string): number {
+    const l = this.launches.get(blockId);
+    return l ? Math.max(0, Date.parse(l.at) + LAUNCH_GRACE_MS - Date.now()) : 0;
   }
 
   listServers(): Promise<ServerState[]> {
@@ -269,7 +305,7 @@ export class RexService {
         out = infos
           .map((s) => ({
             ...s,
-            tabs: s.tabs.map((t) => ({ ...t, panes: t.panes.filter((p) => p.state !== "idle") })).filter((t) => t.panes.length > 0),
+            tabs: s.tabs.map((t) => ({ ...t, panes: t.panes.filter((p) => p.state !== "idle" || p.attention) })).filter((t) => t.panes.length > 0),
           }))
           .filter((s) => s.tabs.length > 0);
       }
@@ -326,6 +362,17 @@ export class RexService {
       const ex = proc.value.last_exit;
       if (ex) info.exited = ex.error ?? `exit code ${ex.exit_code}`;
     }
+    const launch = this.launches.get(blockId);
+    if (launch) {
+      info.launched = launch.command;
+      // The launched command has ended when the shell it was typed into is in the foreground again,
+      // or when the pane's own program exited. On macOS the pane's program is login, not the shell,
+      // so compare with the shell's pid from before the launch, and fall back to the pane's program.
+      const p = proc.status === "fulfilled" ? proc.value : undefined;
+      const settled = Date.now() - Date.parse(launch.at) >= LAUNCH_GRACE_MS;
+      const shellPid = launch.shellPid ?? p?.child?.pid;
+      if (settled && p && (p.last_exit || (shellPid !== undefined && p.foreground?.pid === shellPid))) info.attention = "launch_ended";
+    }
     if (status.status === "fulfilled") {
       let best: StatusRecord | undefined;
       for (const r of status.value.records ?? []) {
@@ -343,7 +390,24 @@ export class RexService {
       }
     }
     if (status.status === "rejected") info.error = errText(status.reason);
+    if (info.attention === "launch_ended" && info.state === "idle" && !info.message) {
+      info.message = `the launched command "${launch!.command}" is no longer running, and the shell is back at its prompt. It may have failed: read the pane.`;
+    }
     return info;
+  }
+
+  /** Describe one pane, as get_overview does, given a fresh view of its session. */
+  async describePane(conn: RexControl, view: SessionView, blockId: string): Promise<{ info: PaneInfo; tab?: number; tabLabel?: string } | undefined> {
+    const windows = tabWindows(view);
+    for (let i = 0; i < windows.length; i++) {
+      const w = windows[i]!;
+      const blocks = windowBlocks(w);
+      const j = blocks.findIndex((b) => b.block.block_id === blockId);
+      if (j < 0) continue;
+      const info = await this.paneInfo(conn, view.session_id!, w, blocks[j]!.block, j + 1, blocks[j]!.floating);
+      return { info, tab: i + 1, tabLabel: w.label };
+    }
+    return undefined;
   }
 
   async resolve(ref: { server: string; session: string; tab?: string | number; pane?: string | number }, level: "session" | "tab" | "pane"): Promise<Resolved> {
@@ -393,6 +457,63 @@ export class RexService {
     const n = Math.max(1, Math.min(lines, 5000));
     const tail = all.slice(-n);
     return { text: tail.join("\n"), lines: tail.length, total_lines: all.length, target: this.target(ref.server, r) };
+  }
+
+  /**
+   * Read the whole screen and scrollback, as `rex capture` prints it, one page at a time.
+   * A page starts at startLine (1-based, from the oldest line) and holds whole lines up to maxBytes.
+   */
+  async readScrollback(
+    ref: PaneRef,
+    opts: { startLine?: number; maxBytes?: number } = {},
+  ): Promise<{ text: string; start_line: number; end_line: number; total_lines: number; next_start_line?: number; target: Record<string, string> }> {
+    const r = await this.resolve(ref, "pane");
+    const content = await this.captureAll(r.conn, r.sessionId, r.blockId!);
+    const all = stripBlankTail(content.replace(/\r/g, "").split("\n"));
+    const maxBytes = Math.max(1024, Math.min(opts.maxBytes ?? SCROLLBACK_PAGE_BYTES, SCROLLBACK_MAX_PAGE_BYTES));
+    const start = Math.max(1, Math.min(opts.startLine ?? 1, all.length || 1));
+    const out: string[] = [];
+    let bytes = 0;
+    for (let i = start - 1; i < all.length; i++) {
+      const n = Buffer.byteLength(all[i]!) + 1;
+      if (out.length > 0 && bytes + n > maxBytes) break;
+      out.push(all[i]!);
+      bytes += n;
+    }
+    const end = start + out.length - 1;
+    const page = { text: out.join("\n"), start_line: start, end_line: end, total_lines: all.length, target: this.target(ref.server, r) };
+    return end < all.length ? { ...page, next_start_line: end + 1 } : page;
+  }
+
+  private async captureAll(conn: RexControl, sessionId: string, blockId: string): Promise<string> {
+    try {
+      const f = await conn.blockMethod<{ content: string }>(sessionId, blockId, "format", { format: "text", trim: true });
+      return f.content;
+    } catch (e) {
+      if (!(e instanceof RexApiError) || e.code !== "too_large") throw e;
+    }
+    const first = await conn.blockMethod<{ content: string; id?: number; total?: number }>(sessionId, blockId, "format", {
+      format: "text",
+      trim: true,
+      max_bytes: 983040,
+    });
+    if (first.id === undefined) return first.content;
+    const parts = [first.content];
+    let offset = Buffer.byteLength(first.content);
+    // A terminal keeps about 64 MiB of scrollback; stop there in case a blob never reports eof.
+    while (offset < SCROLLBACK_MAX_BYTES) {
+      const part = await conn.blockMethod<{ data: string; eof?: boolean }>(sessionId, blockId, "blob_read", { id: first.id, offset, max_bytes: 983040 });
+      parts.push(part.data);
+      offset += Buffer.byteLength(part.data);
+      if (part.eof || part.data.length === 0) break;
+    }
+    return parts.join("");
+  }
+
+  /** The last n lines of a pane's screen and scrollback. */
+  async tail(conn: RexControl, sessionId: string, blockId: string, n: number): Promise<string> {
+    const content = await this.capture(conn, sessionId, blockId);
+    return stripBlankTail(content.replace(/\r/g, "").split("\n")).slice(-n).join("\n");
   }
 
   private async capture(conn: RexControl, sessionId: string, blockId: string): Promise<string> {
@@ -482,7 +603,15 @@ export class RexService {
   private async startCommand(conn: RexControl, sessionId: string, blockId: string | null | undefined, command?: string) {
     if (!command || !blockId) return;
     await sleep(400);
+    let shellPid: number | undefined;
+    try {
+      shellPid = (await conn.blockMethod<ProcessResult>(sessionId, blockId, "process", {}, 5000)).foreground?.pid;
+    } catch {
+      // Without it, launch_ended compares with the pane's own program.
+    }
     await conn.blockMethod(sessionId, blockId, "write", { data: `${command}\r` });
+    this.launches.set(blockId, { command, at: new Date().toISOString(), shellPid });
+    while (this.launches.size > MAX_LAUNCHES) this.launches.delete(this.launches.keys().next().value!);
   }
 
   async createSession(server: string, opts: CreateOptions & { tabLabel?: string }) {

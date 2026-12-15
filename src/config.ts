@@ -19,6 +19,7 @@ export interface Config {
   stateDir: string;
   socksProxy: string | undefined;
   trustProxy: string;
+  waitMaxSeconds: number;
 }
 
 interface FileConfig {
@@ -46,6 +47,16 @@ export function parseServerList(s: string): ServerConfig[] {
 function bool(v: string | undefined): boolean | undefined {
   if (v === undefined || v === "") return undefined;
   return /^(1|true|yes|on)$/i.test(v);
+}
+
+/** The longest wait_for_status and wait_for_any may block, in seconds. */
+export const DEFAULT_WAIT_MAX_SECONDS = 300;
+
+function waitMax(v: string | undefined): number {
+  if (v === undefined || v === "") return DEFAULT_WAIT_MAX_SECONDS;
+  const n = Number(v);
+  if (!Number.isInteger(n) || n < 1 || n > 3600) throw new Error("REX_MCP_WAIT_MAX_SECONDS must be a whole number of seconds from 1 to 3600");
+  return n;
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
@@ -88,5 +99,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     socksProxy: env.REX_MCP_SOCKS_PROXY || undefined,
     trustProxy: env.REX_MCP_TRUST_PROXY || "loopback",
     clientLabel: env.REX_MCP_CLIENT_LABEL ?? file.clientLabel ?? `rex-mcp@${hostname()}`,
+    waitMaxSeconds: waitMax(env.REX_MCP_WAIT_MAX_SECONDS),
   };
 }

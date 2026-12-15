@@ -53,6 +53,7 @@ rex-mcp reads environment variables and an optional JSON file. The environment v
 | `REX_MCP_SOCKS_PROXY` | A SOCKS5 proxy for Rex connections, such as `socks5h://127.0.0.1:1055` for `tailscaled` in userspace mode. | none |
 | `REX_MCP_TRUST_PROXY` | Which reverse proxies to trust for client IPs (the Express "trust proxy" setting). | `loopback` |
 | `REX_MCP_CLIENT_LABEL` | The client name that Rex shows. | `rex-mcp@<hostname>` |
+| `REX_MCP_WAIT_MAX_SECONDS` | The longest `wait_for_status` and `wait_for_any` may block, and their default timeout. Keep it below the tool call timeout of your MCP client. | `300` |
 | `REX_MCP_CONFIG` | A JSON file. See `rex-mcp.example.json`. | `./rex-mcp.json` if it exists |
 | `REX_MCP_HOST`, `REX_MCP_PORT` | The listen address. | `127.0.0.1`, `8787` |
 
@@ -98,8 +99,10 @@ After 5 wrong secrets, the approval request stops. rex-mcp keeps only SHA-256 ha
 | Tool | Kind | Purpose |
 | - | - | - |
 | `list_servers` | read | The known servers, online status, Rex API revision and session count. |
-| `get_overview` | read | The tree of sessions > tabs > panes, with process, working directory, title and status of each pane. `activity_only` shows only panes with a status that is not idle. |
-| `read_pane` | read | The last N lines of a pane's screen and scrollback. |
+| `get_overview` | read | The tree of sessions > tabs > panes, with process, working directory, title and status of each pane. `activity_only` shows only panes with a status that is not idle, or with an attention flag. A pane where rex-mcp launched a command whose process has ended shows `attention: "launch_ended"`. |
+| `read_pane` | read | The last N lines of a pane's screen and scrollback. With `all=true`, the whole scrollback from the oldest line, as `rex capture` prints it, in pages (`start_line`, `max_bytes`, `next_start_line`). |
+| `wait_for_status` | read | Block until one pane reports one of the states (default `done`, `blocked`, `error`), then return its state, status message and last lines. Returns at once if the pane is already in one, unless `require_change=true`. Also returns when the pane closes or its launched command ends. A timeout returns `outcome: "timeout"` and "still <state>", not an error. |
+| `wait_for_any` | read | Block until any pane in a session, or on the whole server, reports one of the states, and return which pane. Only reports that arrive during the wait count, unless `include_current=true`. `ignore_panes` leaves panes out. |
 | `send_input` | control | Paste text, then press keys such as `enter`, `esc`, `ctrl+c`, `shift+tab`, `up`. `submit` presses Enter at the end. |
 | `create_session` | control | A session with one tab and one shell. Optional label, working directory and start command. |
 | `create_tab` | control | A tab in a session. Optional label, working directory and start command. |

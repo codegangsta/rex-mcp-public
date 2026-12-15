@@ -156,6 +156,22 @@ export class ServerPool {
     return slot.connecting;
   }
 
+  /**
+   * Open a separate connection to a server, for a caller that subscribes to events.
+   * Its subscriptions never touch the shared connection. The caller closes it.
+   */
+  async openExtra(name: string): Promise<RexControl> {
+    await this.refresh();
+    const slot = this.slots.get(name);
+    if (!slot) throw new Error(`unknown server "${name}"`);
+    if (slot.entry.tailnetOnline === false) throw new Error(`server "${name}" is offline in Tailscale`);
+    try {
+      return await RexControl.connect(slot.entry.endpoint, { client: this.client, timeoutMs: this.connectTimeoutMs, socksProxy: this.socksProxy });
+    } catch (e) {
+      throw new Error(`cannot connect to server "${name}" at ${slot.entry.endpoint}: ${errText(e)}`);
+    }
+  }
+
   private async open(slot: Slot): Promise<RexControl> {
     const endpoint = slot.entry.endpoint;
     let conn: RexControl | undefined;
