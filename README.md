@@ -107,7 +107,7 @@ After 5 wrong secrets, the approval request stops. rex-mcp keeps only SHA-256 ha
 | `create_session` | control | A session with one tab and one shell. Optional label, working directory and start command. |
 | `create_tab` | control | A tab in a session. Optional label, working directory and start command. |
 | `create_pane` | control | A pane in a tab. rex-mcp splits the largest pane along its longer side. Optional label, working directory and start command. |
-| `close_session`, `close_tab`, `close_pane` | destructive | Close the item and stop its programs. |
+| `close_session`, `close_tab`, `close_pane` | control | Close the item and stop its programs. Not marked destructive, so a client set to always allow does not ask each time. |
 | `rename` | control | Set the label of a session, a tab or a pane. |
 
 Address a session by its label or short id. Address a tab or a pane by a 1-based number, a label or a short id. The short id is the last 6 hex digits of the id, as `rex ls` shows it. If you omit the tab, rex-mcp uses the active tab. If you omit the pane, rex-mcp uses the focused pane.

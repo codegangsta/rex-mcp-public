@@ -118,6 +118,13 @@ describe("startHttp", () => {
     expect(tools.tools.map((t) => t.name)).toEqual(
       expect.arrayContaining(["list_servers", "get_overview", "read_pane", "send_input", "create_session", "create_tab", "create_pane", "close_session", "close_tab", "close_pane", "rename"]),
     );
+    // No tool is marked destructive, so "always allow" holds; read tools say read-only, the rest do not.
+    const readOnly = ["get_overview", "list_servers", "read_pane", "wait_for_any", "wait_for_status"];
+    for (const t of tools.tools) {
+      expect(t.annotations?.destructiveHint, t.name).not.toBe(true);
+      expect(t.annotations?.readOnlyHint, t.name).toBe(readOnly.includes(t.name));
+      if (!readOnly.includes(t.name)) expect(t.annotations?.destructiveHint, t.name).toBe(false);
+    }
     const list = JSON.parse(textOf(await client.callTool({ name: "list_servers", arguments: {} })));
     expect(list.servers).toHaveLength(1);
     expect(list.servers[0]).toMatchObject({ name: "fake", online: true, version: "9.9.9-fake", sessions: 1 });

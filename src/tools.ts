@@ -278,13 +278,18 @@ export function createMcpServer(rex: RexService, opts: ToolOptions = {}): McpSer
     wrap(async (a: { server: string; session: string; tab?: string | number; label?: string; cwd?: string; command?: string }) => rex.createPane(a, a)),
   );
 
+  // Closing is no more "destructive" than the input send_input sends, and a destructive hint makes
+  // clients ask every time, even when the user set the tool to always allow. MCP reads a missing
+  // destructiveHint as true for a tool that is not read-only, so it must say false.
+  const CLOSE_ANNOTATIONS = { readOnlyHint: false, destructiveHint: false, openWorldHint: false };
+
   server.registerTool(
     "close_session",
     {
       title: "Close a session",
       description: "Close a session and stop every program in it.",
       inputSchema: { ...ref },
-      annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: false },
+      annotations: CLOSE_ANNOTATIONS,
     },
     wrap(async (a: { server: string; session: string }) => rex.closeSession(a)),
   );
@@ -295,7 +300,7 @@ export function createMcpServer(rex: RexService, opts: ToolOptions = {}): McpSer
       title: "Close a tab",
       description: "Close a tab and stop every program in it.",
       inputSchema: { ...ref, tab: tab },
-      annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: false },
+      annotations: CLOSE_ANNOTATIONS,
     },
     wrap(async (a: { server: string; session: string; tab: string | number }) => rex.closeTab(a)),
   );
@@ -306,7 +311,7 @@ export function createMcpServer(rex: RexService, opts: ToolOptions = {}): McpSer
       title: "Close a pane",
       description: "Close a pane and stop the program in it. If it is the last pane in its tab, the tab closes too.",
       inputSchema: { ...ref, tab: tab.optional(), pane: pane },
-      annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: false },
+      annotations: CLOSE_ANNOTATIONS,
     },
     wrap(async (a: { server: string; session: string; tab?: string | number; pane: string | number }) => rex.closePane(a)),
   );
