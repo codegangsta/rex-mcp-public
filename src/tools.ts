@@ -2,7 +2,8 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import { errText } from "./rex/pool.js";
-import type { RexService } from "./rex/service.js";
+import type { RexService, ServerOverview } from "./rex/service.js";
+import { preview } from "./rex/status.js";
 import { DEFAULT_WAIT_STATES, WAIT_STATES, waitForAny, waitForStatus } from "./rex/wait.js";
 import { DEFAULT_WAIT_MAX_SECONDS } from "./config.js";
 
@@ -10,9 +11,12 @@ export const SERVER_INFO = { name: "rex-mcp", version: "0.1.0" };
 
 const INSTRUCTIONS = `This server gives status and control of Superlogical Rex terminal servers.
 The hierarchy is server > session > tab > pane. Coding agents run in panes.
-Start with get_overview. Use activity_only=true to see only panes that report a status (working, blocked, done, error).
-A pane in state "blocked" waits for input. Use read_pane to see its screen, then send_input to answer.
-To wait for an agent, do not poll get_overview or read_pane. Call wait_for_status for one pane, or wait_for_any for every pane in a session or on a server. They return as soon as a pane reports done, blocked, or error, with the last lines of its screen. A timeout returns normally with "still <state>": call again to keep waiting.
+Start with get_overview: one line per tab with its state (working, done, blocked, error, idle), how long it has been in it, and for coding agents the final response, the question, or the current activity. Use activity_only=true to leave out idle tabs. Pass the cursor it returns as since on the next call to get only the tabs that changed.
+Most check-ins need no pane reads. read_pane with response=true gives a pane's whole final response. Read the screen only when the overview does not say enough.
+A pane in state "blocked" waits for input: ask says what it asks. Answer with send_input; read_pane shows the screen if the options are not listed.
+"quiet" on a working pane means its last tool started that long ago: it may be stuck, such as on a hung test run.
+"bg" lists background jobs, such as shells an agent left running. They do not change the state: a pane that is done with a shell still running shows done.
+To wait for an agent, do not poll get_overview or read_pane. Call wait_for_status for one pane, or wait_for_any for every pane in a session or on a server. They return as soon as a pane reports done, blocked, or error, with its final response when there is one, else the last lines of its screen. A timeout returns normally with "still <state>": call again to keep waiting.
 After send_input to a pane that is already done, call wait_for_status with require_change=true, so that the old "done" does not count.
 A pane with attention "launch_ended" ran a command that create_session, create_tab, or create_pane started, and that command has ended. The agent may have failed to start: read the pane.
 Address a session by its label or short id. Address a tab or a pane by its 1-based number, label, or short id.
@@ -29,6 +33,28 @@ const startOpts = {
   cwd: z.string().optional().describe("The working directory on the server's machine. The default is the home directory."),
   command: z.string().optional().describe("A command to type into the new shell, such as \"claude\". The shell stays open after the command ends."),
 };
+
+function okText(text: string): CallToolResult {
+  return { content: [{ type: "text", text }] };
+}
+
+/** The tree that get_overview gave before the compact form, with each response cut to a preview. */
+function verboseTree(ovs: ServerOverview[]): ServerOverview[] {
+  for (const ov of ovs) {
+    for (const s of ov.sessions ?? []) {
+      for (const t of s.tabs) {
+        for (const p of t.panes) {
+          delete p.pending;
+          if (p.response !== undefined) {
+            (p as { response_bytes?: number }).response_bytes = Buffer.byteLength(p.response);
+            p.response = preview(p.response, 200);
+          }
+        }
+      }
+    }
+  }
+  return ovs;
+}
 
 function ok(value: unknown): CallToolResult {
   return { content: [{ type: "text", text: JSON.stringify(value, null, 1) }] };
@@ -64,7 +90,7 @@ export function createMcpServer(rex: RexService, opts: ToolOptions = {}): McpSer
     .max(waitMax)
     .optional()
     .describe(`How long to wait, in seconds. The default and the maximum are ${waitMax}. On timeout the result says "still <state>"; it is not an error.`);
-  const waitLines = z.number().int().min(0).max(500).optional().describe("How many of the pane's last lines to return with the result. The default is 20. Use 0 for none.");
+  const waitLines = z.number().int().min(0).max(500).optional().describe("How many of the pane's last lines to return with the result. The default is 20, or none when the pane reported its final response. Use 0 for none.");
 
   server.registerTool(
     "list_servers",
@@ -86,18 +112,25 @@ export function createMcpServer(rex: RexService, opts: ToolOptions = {}): McpSer
     {
       title: "Get the overview",
       description:
-        'Get a tree of sessions > tabs > panes on all servers, or on one server. Each pane shows its process, working directory, title, and the status that its program reports: idle, working, done, blocked, or error. A blocked pane waits for input. A pane where rex-mcp started a command shows it as "launched". If that command has ended and the shell is back at its prompt, the pane has attention "launch_ended", even when its state is idle: the agent may have exited at a prompt, such as a folder trust question. "exited" shows how the pane\'s own program ended. Rex does not report the exit code of a command inside the shell. To wait for a change, use wait_for_status or wait_for_any instead of calling this again.',
+        'Get every tab on all servers, or on one, with one status each, in compact JSON: one line per tab. Each line has the tab number and short id (pass either as tab), its label, state (working, done, blocked, error, or idle), "for" (how long in that state), and when they apply: response (a preview of a coding agent\'s final response), ask (what a blocked pane asks: kind question or permission, text, options), doing (what a working pane does now), quiet (a working pane whose last tool started that long ago: it may be stuck), bg (background jobs with how long each has run; they never change the state), msg, attention, and proc (the process of a pane with no status). "pane" appears only in tabs with more than one pane. A pane where rex-mcp started a command that has ended, with the shell back at its prompt, has attention "launch_ended": the agent may have exited at a prompt, such as a folder trust question. Every call returns a cursor; pass it as since on the next call to list only the tabs whose state, response or question changed, plus the ones that are gone. verbose=true gives the full tree of sessions > tabs > panes with ids, cwd, titles, launch commands and status details, as before. To wait for a change, use wait_for_status or wait_for_any instead of calling this again.',
       inputSchema: {
         server: z.string().optional().describe("Only this server. Omit it for all servers."),
         session: z.string().optional().describe("Only this session (label or short id). Requires server."),
-        activity_only: z.boolean().optional().describe('Show only panes with a status that is not idle or with an attention flag, and the tabs and sessions that hold them.'),
+        activity_only: z.boolean().optional().describe("Leave out idle tabs that have no attention flag."),
+        since: z.string().optional().describe("A cursor from an earlier get_overview call: list only the tabs that changed since then."),
+        verbose: z.boolean().optional().describe("Return the full tree with every id, cwd, title, launch command and status field."),
       },
       annotations: { readOnlyHint: true, openWorldHint: false },
     },
-    wrap(async (a: { server?: string; session?: string; activity_only?: boolean }) => {
-      if (a.session && !a.server) throw new Error("session requires server");
-      return rex.overview({ server: a.server, session: a.session, activityOnly: a.activity_only });
-    }),
+    async (a: { server?: string; session?: string; activity_only?: boolean; since?: string; verbose?: boolean }): Promise<CallToolResult> => {
+      try {
+        if (a.session && !a.server) throw new Error("session requires server");
+        if (a.verbose) return ok(verboseTree(await rex.overview({ server: a.server, session: a.session, activityOnly: a.activity_only })));
+        return okText(await rex.compactOverview({ server: a.server, session: a.session, activityOnly: a.activity_only, since: a.since }));
+      } catch (e) {
+        return { isError: true, content: [{ type: "text", text: errText(e) }] };
+      }
+    },
   );
 
   server.registerTool(
@@ -105,7 +138,7 @@ export function createMcpServer(rex: RexService, opts: ToolOptions = {}): McpSer
     {
       title: "Read a pane",
       description:
-        "Get a pane's text. By default, the last lines of its screen and scrollback. With all=true, the whole screen and scrollback from the oldest line, as `rex capture` prints it, in pages: a page holds whole lines up to max_bytes, and next_start_line, when present, is where the next page starts.",
+        "Get a pane's text. With response=true, the final response that its coding agent reported in its status (up to 2048 bytes, no screen read). By default, the last lines of its screen and scrollback. With all=true, the whole screen and scrollback from the oldest line, as `rex capture` prints it, in pages: a page holds whole lines up to max_bytes, and next_start_line, when present, is where the next page starts.",
       inputSchema: {
         ...ref,
         tab: tab.optional(),
@@ -114,10 +147,12 @@ export function createMcpServer(rex: RexService, opts: ToolOptions = {}): McpSer
         all: z.boolean().optional().describe("Read the whole scrollback, from the oldest line, in pages."),
         start_line: z.number().int().min(1).optional().describe("With all=true: the 1-based line to start the page at. The default is 1. Use next_start_line from the previous page."),
         max_bytes: z.number().int().min(1024).max(1_000_000).optional().describe("With all=true: the most bytes of text in the page. The default is 200000."),
+        response: z.boolean().optional().describe("Return the agent's last final response from its status instead of the screen. cut_bytes says how much the status had to leave out."),
       },
       annotations: { readOnlyHint: true, openWorldHint: false },
     },
-    wrap(async (a: { server: string; session: string; tab?: string | number; pane?: string | number; lines?: number; all?: boolean; start_line?: number; max_bytes?: number }) => {
+    wrap(async (a: { server: string; session: string; tab?: string | number; pane?: string | number; lines?: number; all?: boolean; start_line?: number; max_bytes?: number; response?: boolean }) => {
+      if (a.response) return rex.lastResponse(a);
       if (a.all) return rex.readScrollback(a, { startLine: a.start_line, maxBytes: a.max_bytes });
       const r = await rex.readPane(a, a.lines ?? 80);
       return { target: r.target, lines: r.lines, total_lines: r.total_lines, text: r.text };
@@ -129,7 +164,7 @@ export function createMcpServer(rex: RexService, opts: ToolOptions = {}): McpSer
     {
       title: "Wait for a pane's status",
       description:
-        'Block until one pane reports one of the states, then return its state, status message, and last lines. Use it instead of polling get_overview or read_pane. It returns at once if the pane is already in one of the states, unless require_change=true. It also returns when the pane closes (outcome "closed") and when a command that rex-mcp launched in the pane ends (outcome "launch_ended"). On timeout it returns normally with outcome "timeout" and a summary such as "still working after 300 s": call it again to keep waiting.',
+        'Block until one pane reports one of the states, then return its state, status message, and its final response when its agent reported one (else its last lines). Use it instead of polling get_overview or read_pane. It returns at once if the pane is already in one of the states, unless require_change=true. It also returns when the pane closes (outcome "closed") and when a command that rex-mcp launched in the pane ends (outcome "launch_ended"). On timeout it returns normally with outcome "timeout" and a summary such as "still working after 300 s": call it again to keep waiting.',
       inputSchema: {
         ...ref,
         tab: tab.optional(),
@@ -157,13 +192,13 @@ export function createMcpServer(rex: RexService, opts: ToolOptions = {}): McpSer
     {
       title: "Wait for any pane",
       description:
-        'Block until any pane in a session, or on the whole server, reports one of the states, then return which pane it is (in target), its state, status message, and last lines. Only panes whose programs report a status, such as coding agents, can wake it. Only reports that arrive during the wait count, so a pane that sits at done does not end it at once; set include_current=true to also return a pane that is already in one of the states. On timeout it returns normally with outcome "timeout". To keep watching after it returns, handle the pane and call it again.',
+        'Block until any pane in a session, or on the whole server, reports one of the states, then return which pane it is (in target), its state, status message, and its final response when there is one (else its last lines). When several panes change together, the top-level fields describe the first and panes lists every one. A background job that changes on a pane that was already done does not count. Only panes whose programs report a status, such as coding agents, can wake it. Only reports that arrive during the wait count, so a pane that sits at done does not end it at once; set include_current=true to also return the panes that are already in one of the states. On timeout it returns normally with outcome "timeout". To keep watching after it returns, handle the pane and call it again.',
       inputSchema: {
         server: ref.server,
         session: z.string().optional().describe("Only this session (label or short id). Omit it for every session on the server."),
         states: waitStates,
         timeout_seconds: waitTimeout,
-        include_current: z.boolean().optional().describe("Return at once with a pane that is already in one of the states."),
+        include_current: z.boolean().optional().describe("Return at once with every pane that is already in one of the states."),
         ignore_panes: z.array(z.string()).max(100).optional().describe("Panes to leave out, by short id or block id, such as your own pane."),
         lines: waitLines,
       },

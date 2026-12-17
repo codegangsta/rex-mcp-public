@@ -2,11 +2,13 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { RexApiError, type RexControl } from "./control.js";
 import { parseKey } from "./keys.js";
 import { errText, type ServerPool, type ServerState } from "./pool.js";
+import { randomBytes } from "node:crypto";
+import { fingerprint, formatCompact, tabPanes } from "./compact.js";
+import { STATE_RANK, maxState, rollup, type ActivityState, type Ask, type BackgroundJob, type StatusRecord } from "./status.js";
 
+export type { ActivityState } from "./status.js";
 export const SHELL_FLAVOR = "com.superlogical.terminal.shell";
 const TERMINAL_CREATOR = "com.superlogical.terminal";
-const STATE_RANK = ["idle", "done", "working", "error", "blocked"] as const;
-export type ActivityState = (typeof STATE_RANK)[number];
 
 interface ViewBlock {
   block_id: string | null;
@@ -43,18 +45,6 @@ export interface SessionView {
   windows: ViewWindow[] | null;
 }
 
-interface StatusRecord {
-  id?: string;
-  app?: string;
-  effective_app?: string;
-  state: string;
-  kind?: string;
-  msg?: string;
-  title?: string;
-  progress?: number | null;
-  updated_at: string;
-}
-
 interface ProcInfo {
   pid?: number;
   name?: string;
@@ -89,7 +79,26 @@ export interface PaneInfo {
   app?: string;
   message?: string;
   progress?: number;
+  /** When the record that decided the state was last reported. */
   updated_at?: string;
+  /** The final response of the last turn, from the Claude Code hook. Up to 2048 bytes. */
+  response?: string;
+  /** Bytes cut from the end of response to fit the status. */
+  response_cut?: number;
+  /** What a working pane is doing now, if its program says. */
+  activity?: string;
+  /** When the current activity started. */
+  activity_since?: string;
+  /** What a blocked pane asks. */
+  ask?: Ask;
+  /** Background jobs, such as shells and agents Claude Code started. They never change the state. */
+  background?: BackgroundJob[];
+  /** The background jobs the hook listed at the end of the turn, when Rex has no records for them. */
+  background_note?: string;
+  /** True when the Claude Code status hook reports this pane. */
+  hook?: boolean;
+  /** The hook's report for the latest change has not arrived yet. Waits look again. Not shown. */
+  pending?: boolean;
   exited?: string;
   launched?: string;
   attention?: "launch_ended";
@@ -126,17 +135,6 @@ export interface ServerOverview {
 
 export function shortId(id: string): string {
   return id.replace(/-/g, "").slice(-6);
-}
-
-function rank(s: string): number {
-  const i = STATE_RANK.indexOf(s as ActivityState);
-  return i < 0 ? 0 : i;
-}
-
-function maxState(states: ActivityState[]): ActivityState {
-  let best: ActivityState = "idle";
-  for (const s of states) if (rank(s) > rank(best)) best = s;
-  return best;
 }
 
 export function matchById(id: string, ref: string): boolean {
@@ -233,6 +231,14 @@ export interface InputOptions {
   delayMs?: number;
 }
 
+/** The most changes-since cursors that RexService remembers. The oldest are forgotten first. */
+const MAX_CURSORS = 64;
+
+interface Snapshot {
+  scope: string;
+  panes: Map<string, { fp: string; where: string }>;
+}
+
 /** The most launches that RexService remembers. The oldest are forgotten first. */
 const MAX_LAUNCHES = 1000;
 const SCROLLBACK_PAGE_BYTES = 200_000;
@@ -258,6 +264,10 @@ export class RexService {
    * restart forgets them. They let the overview flag a pane whose launched command has ended.
    */
   private readonly launches = new Map<string, Launch>();
+  /** What each pane looked like at each cursor that get_overview handed out. Memory only. */
+  private readonly snapshots = new Map<string, Snapshot>();
+  private readonly boot = randomBytes(3).toString("hex");
+  private nextCursor = 0;
 
   constructor(pool: ServerPool) {
     this.pool = pool;
@@ -284,6 +294,65 @@ export class RexService {
   async overview(opts: { server?: string; activityOnly?: boolean; session?: string } = {}): Promise<ServerOverview[]> {
     const names = opts.server ? [opts.server] : await this.pool.names();
     return Promise.all(names.map((n) => this.serverOverview(n, opts.activityOnly ?? false, opts.session)));
+  }
+
+  /**
+   * The compact overview as JSON text. With since, a cursor from an earlier call, it lists only the
+   * panes that changed since then, and the ones that are gone. Every call returns a new cursor.
+   */
+  async compactOverview(opts: { server?: string; activityOnly?: boolean; session?: string; since?: string } = {}): Promise<string> {
+    const ovs = await this.overview({ server: opts.server, session: opts.session });
+    const now = Date.now();
+    const scope = `${opts.server ?? "*"}|${opts.session ?? "*"}`;
+    const panes = new Map<string, { fp: string; where: string }>();
+    for (const ov of ovs) {
+      for (const sess of ov.sessions ?? []) {
+        for (const t of sess.tabs) {
+          for (const p of tabPanes(t)) panes.set(p.block_id, { fp: fingerprint(p, now), where: `${sess.label ?? sess.id} tab ${t.id}${t.panes.length > 1 ? ` pane ${p.pane}` : ""}${t.label ? ` (${t.label})` : ""}` });
+        }
+      }
+    }
+    // Servers that are offline now keep their old entries, so they are not reported gone.
+    const before = opts.since ? this.snapshots.get(opts.since) : undefined;
+    const offline = new Set(ovs.filter((o) => !o.online).map((o) => o.server));
+    const cursor = `${this.boot}.${++this.nextCursor}`;
+    this.snapshots.set(cursor, { scope, panes });
+    while (this.snapshots.size > MAX_CURSORS) this.snapshots.delete(this.snapshots.keys().next().value!);
+    const extra: { cursor: string; since?: string; unknownCursor?: boolean; gone?: string[] } = { cursor };
+    let changedFrom: Map<string, string> | undefined;
+    if (opts.since) {
+      extra.since = opts.since;
+      if (!before) extra.unknownCursor = true;
+      else {
+        changedFrom = new Map([...before.panes].map(([k, v]) => [k, v.fp]));
+        if (before.scope === scope && offline.size === 0) {
+          const gone = [...before.panes].filter(([k]) => !panes.has(k)).map(([, v]) => v.where);
+          if (gone.length) extra.gone = gone;
+        }
+      }
+    }
+    return formatCompact(ovs, extra, { activityOnly: opts.activityOnly, changedFrom, now });
+  }
+
+  /** The final response that a pane's program reported, as the status holds it. */
+  async lastResponse(ref: PaneRef): Promise<Record<string, unknown>> {
+    const r = await this.resolve(ref, "pane");
+    const d = await this.describePane(r.conn, r.view, r.blockId!);
+    const target = this.target(ref.server, r);
+    if (!d) throw new Error("the pane is gone");
+    const p = d.info;
+    const out: Record<string, unknown> = { target, state: p.state };
+    if (p.updated_at) out.updated_at = p.updated_at;
+    if (p.response !== undefined) {
+      out.response = p.response;
+      if (p.response_cut) out.cut_bytes = p.response_cut;
+    } else {
+      out.response = null;
+      out.note = p.hook
+        ? `no final response: the pane is ${p.state}${p.message ? ` (${p.message})` : ""}`
+        : "this pane's program does not report its response; read the screen instead";
+    }
+    return out;
   }
 
   private async serverOverview(server: string, activityOnly: boolean, sessionRef?: string): Promise<ServerOverview> {
@@ -374,19 +443,23 @@ export class RexService {
       if (settled && p && (p.last_exit || (shellPid !== undefined && p.foreground?.pid === shellPid))) info.attention = "launch_ended";
     }
     if (status.status === "fulfilled") {
-      let best: StatusRecord | undefined;
-      for (const r of status.value.records ?? []) {
-        if (!best || rank(r.state) > rank(best.state) || (rank(r.state) === rank(best.state) && r.updated_at > best.updated_at)) best = r;
-      }
-      if (best) {
-        info.state = STATE_RANK[rank(best.state)]!;
-        if (best.kind) info.waiting_for = best.kind;
-        const app = best.effective_app ?? best.app;
-        if (app) info.app = app;
-        const msg = best.msg || best.title;
-        if (msg) info.message = msg;
-        if (typeof best.progress === "number") info.progress = best.progress;
-        info.updated_at = best.updated_at;
+      const st = rollup(status.value.records ?? []);
+      if (st) {
+        info.state = st.state;
+        if (st.kind) info.waiting_for = st.kind;
+        if (st.app) info.app = st.app;
+        if (st.message) info.message = st.message;
+        if (typeof st.progress === "number") info.progress = st.progress;
+        if (st.since) info.updated_at = st.since;
+        if (st.response !== undefined) info.response = st.response;
+        if (st.responseCut) info.response_cut = st.responseCut;
+        if (st.activity) info.activity = st.activity;
+        if (st.activitySince) info.activity_since = st.activitySince;
+        if (st.ask) info.ask = st.ask;
+        if (st.background) info.background = st.background;
+        if (st.backgroundNote) info.background_note = st.backgroundNote;
+        if (st.hook) info.hook = true;
+        if (st.pending) info.pending = true;
       }
     }
     if (status.status === "rejected") info.error = errText(status.reason);

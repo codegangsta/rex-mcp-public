@@ -99,10 +99,10 @@ After 5 wrong secrets, the approval request stops. rex-mcp keeps only SHA-256 ha
 | Tool | Kind | Purpose |
 | - | - | - |
 | `list_servers` | read | The known servers, online status, Rex API revision and session count. |
-| `get_overview` | read | The tree of sessions > tabs > panes, with process, working directory, title and status of each pane. `activity_only` shows only panes with a status that is not idle, or with an attention flag. A pane where rex-mcp launched a command whose process has ended shows `attention: "launch_ended"`. |
-| `read_pane` | read | The last N lines of a pane's screen and scrollback. With `all=true`, the whole scrollback from the oldest line, as `rex capture` prints it, in pages (`start_line`, `max_bytes`, `next_start_line`). |
-| `wait_for_status` | read | Block until one pane reports one of the states (default `done`, `blocked`, `error`), then return its state, status message and last lines. Returns at once if the pane is already in one, unless `require_change=true`. Also returns when the pane closes or its launched command ends. A timeout returns `outcome: "timeout"` and "still <state>", not an error. |
-| `wait_for_any` | read | Block until any pane in a session, or on the whole server, reports one of the states, and return which pane. Only reports that arrive during the wait count, unless `include_current=true`. `ignore_panes` leaves panes out. |
+| `get_overview` | read | Compact JSON, one line per tab: state, how long in it, and for coding agents the final response (preview), the question, the current activity, a `quiet` stale hint, and background jobs. Every call returns a `cursor`; `since=<cursor>` lists only the tabs that changed, and the ones that are gone. `activity_only` leaves out idle tabs. `verbose=true` gives the full tree of sessions > tabs > panes with ids, cwd, titles and launch commands, as before. A pane where rex-mcp launched a command whose process has ended shows `attention: "launch_ended"`. |
+| `read_pane` | read | The last N lines of a pane's screen and scrollback. With `response=true`, the agent's last final response from its status instead (up to 2048 bytes). With `all=true`, the whole scrollback from the oldest line, as `rex capture` prints it, in pages (`start_line`, `max_bytes`, `next_start_line`). |
+| `wait_for_status` | read | Block until one pane reports one of the states (default `done`, `blocked`, `error`), then return its state, status message, and its final response when there is one (else its last lines). Returns at once if the pane is already in one, unless `require_change=true`. Also returns when the pane closes or its launched command ends. A timeout returns `outcome: "timeout"` and "still <state>", not an error. |
+| `wait_for_any` | read | Block until any pane in a session, or on the whole server, reports one of the states, and return which pane, with its final response. When several change together, `panes` lists every one. Only reports that arrive during the wait count, unless `include_current=true`; a background job changing on a pane that was already done does not count. `ignore_panes` leaves panes out. |
 | `send_input` | control | Paste text, then press keys such as `enter`, `esc`, `ctrl+c`, `shift+tab`, `up`. `submit` presses Enter at the end. |
 | `create_session` | control | A session with one tab and one shell. Optional label, working directory and start command. |
 | `create_tab` | control | A tab in a session. Optional label, working directory and start command. |
@@ -115,6 +115,28 @@ Address a session by its label or short id. Address a tab or a pane by a 1-based
 A start command goes into an interactive shell as typed input. Thus the pane stays open when the command ends.
 
 A `blocked` pane waits for an answer. Its `waiting_for` field tells if it is a `permission`, a `question` or `auth`.
+
+## Pane status
+
+A terminal holds many OSC 7501 status records: a root, plus children by id. rex-mcp gives each pane one status, in this order: `blocked` or `error` in any record; else the `turn` record of the Claude Code hook below, if present; else the program's root record; else the highest-ranked record. Child records in state `working` are background jobs. They are listed as `bg` (or `background`) and never change the state, so a pane that is done with a shell still running shows `done`.
+
+### The Claude Code hook
+
+`hooks/claude-rex-status.mjs` makes Claude Code report each turn, its final response and its current tool in records of its own, `turn` and `turn/act`, which Claude Code never writes. Without it, newer Claude Code versions keep the pane at `working` after a turn while a background shell runs, and the final response is only on the screen.
+
+Add it to `~/.claude/settings.json` (it needs Node 22 or later on `PATH`; it does nothing outside Rex):
+
+```json
+"hooks": {
+  "UserPromptSubmit": [{ "hooks": [{ "type": "command", "async": true, "command": "[ -n \"$REX_BLOCK\" ] && /path/to/rex-mcp/hooks/claude-rex-status.mjs 2>/dev/null; exit 0" }] }],
+  "PreToolUse":       [{ "hooks": [{ "type": "command", "async": true, "command": "…the same…" }] }],
+  "Stop":             [{ "hooks": [{ "type": "command", "async": true, "command": "…the same…" }] }],
+  "StopFailure":      [{ "hooks": [{ "type": "command", "async": true, "command": "…the same…" }] }],
+  "Interrupt":        [{ "hooks": [{ "type": "command", "async": true, "command": "…the same…" }] }]
+}
+```
+
+The final response goes into the `turn` record's msg, one line, with line breaks as `␤` (rex-mcp turns them back), control characters removed, and cut at a character boundary to 2048 bytes, keeping the start, ending in `…[+N B]` when cut. Its title lists the background jobs left running, such as `bg 1: npm run watch`.
 
 ## Deployment with Docker
 

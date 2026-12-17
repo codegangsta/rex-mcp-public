@@ -122,8 +122,9 @@ describe("startHttp", () => {
     expect(list.servers).toHaveLength(1);
     expect(list.servers[0]).toMatchObject({ name: "fake", online: true, version: "9.9.9-fake", sessions: 1 });
     const ov = JSON.parse(textOf(await client.callTool({ name: "get_overview", arguments: {} })));
-    expect(ov[0].counts).toMatchObject({ blocked: 1, idle: 1 });
-    expect(ov[0].sessions[0].label).toBe("alpha");
+    expect(ov.cursor).toMatch(/^[0-9a-f]+\.\d+$/);
+    expect(ov.servers[0].counts).toEqual({ blocked: 1, idle: 1 });
+    expect(ov.servers[0].sessions[0].session).toBe("alpha");
     await client.close();
   });
 
@@ -131,7 +132,7 @@ describe("startHttp", () => {
     const client = await connect(`${base}/mcp`, { Authorization: `Bearer ${TOKEN}` });
     const list = JSON.parse(textOf(await client.callTool({ name: "list_servers", arguments: {} })));
     expect(list.servers[0].name).toBe("fake");
-    const ov = JSON.parse(textOf(await client.callTool({ name: "get_overview", arguments: { activity_only: true } })));
+    const ov = JSON.parse(textOf(await client.callTool({ name: "get_overview", arguments: { activity_only: true, verbose: true } })));
     expect(ov[0].sessions[0].tabs[0].panes).toHaveLength(1);
     await client.close();
   });

@@ -30,9 +30,20 @@ export interface WaitResult {
   attention?: string;
   launched?: string;
   process?: string;
+  /** The final response, when the pane's agent reported one (the Claude Code hook). */
+  response?: string;
+  response_cut?: number;
+  ask?: PaneInfo["ask"];
+  activity?: string;
+  background?: PaneInfo["background"];
   waited_seconds: number;
   target: Record<string, string>;
   tail?: string;
+}
+
+/** wait_for_any: the first pane in the top-level fields, every pane that changed in panes. */
+export interface WaitAnyResult extends WaitResult {
+  panes?: WaitResult[];
 }
 
 interface BlockSignal {
@@ -125,10 +136,20 @@ function fromInfo(info: PaneInfo): Partial<WaitResult> {
   if (info.attention) out.attention = info.attention;
   if (info.launched) out.launched = info.launched;
   if (info.process) out.process = info.process;
+  if (info.response !== undefined) out.response = info.response;
+  if (info.response_cut) out.response_cut = info.response_cut;
+  if (info.ask) out.ask = info.ask;
+  if (info.activity && info.state === "working") out.activity = info.activity;
+  if (info.background?.length) out.background = info.background;
   return out;
 }
 
-async function addTail(svc: RexService, conn: RexControl, sessionId: string, blockId: string, lines: number, res: WaitResult): Promise<WaitResult> {
+/**
+ * Add the pane's last lines. With lines left out, a pane that reported its final response gets
+ * none, since the response says more than the screen.
+ */
+async function addTail(svc: RexService, conn: RexControl, sessionId: string, blockId: string, lines: number | undefined, res: WaitResult): Promise<WaitResult> {
+  if (lines === undefined) lines = res.response !== undefined && res.state === "done" ? 0 : 20;
   if (lines <= 0) return res;
   try {
     res.tail = await svc.tail(conn, sessionId, blockId, lines);
@@ -155,7 +176,7 @@ export interface WaitOptions {
 export async function waitForStatus(svc: RexService, ref: PaneRef, opts: WaitOptions): Promise<WaitResult> {
   const states = opts.states?.length ? opts.states : DEFAULT_WAIT_STATES;
   const timeoutMs = clampSeconds(opts.timeoutSeconds, opts.maxSeconds) * 1000;
-  const lines = Math.max(0, Math.min(opts.lines ?? 20, 500));
+  const lines = opts.lines === undefined ? undefined : Math.max(0, Math.min(opts.lines, 500));
   const r = await svc.resolve(ref, "pane");
   const blockId = r.blockId!;
   const sessionId = r.sessionId;
@@ -182,7 +203,7 @@ export async function waitForStatus(svc: RexService, ref: PaneRef, opts: WaitOpt
       } catch {
         return undefined;
       }
-      const d = await svc.describePane(r.conn, view, blockId);
+      const d = await settle(await svc.describePane(r.conn, view, blockId), () => svc.describePane(r.conn, view, blockId));
       return d && { view, d };
     };
     const finish = (outcome: WaitOutcome, summary: string, seen: { view: SessionView; d: { info: PaneInfo; tab?: number; tabLabel?: string } }) =>
@@ -235,14 +256,40 @@ export interface WaitAnyOptions extends Omit<WaitOptions, "requireChange"> {
   ignore?: string[];
 }
 
+/** After the first pane changes, how long wait_for_any keeps collecting others that change with it. */
+export let WAIT_ANY_GATHER_MS = 400;
+export function setWaitAnyGatherMs(ms: number) {
+  WAIT_ANY_GATHER_MS = ms;
+}
+/** How long to wait for the hook's report after Claude Code's own, and how many times. */
+export let SETTLE_MS = 400;
+export function setSettleMs(ms: number) {
+  SETTLE_MS = ms;
+}
+const SETTLE_TRIES = 3;
+
+/** Look at a pane again while the hook's report for its change is still on its way. */
+async function settle<T extends { info: PaneInfo } | undefined>(d: T, again: () => Promise<T>): Promise<T> {
+  for (let i = 0; i < SETTLE_TRIES && d?.info.pending; i++) {
+    await new Promise((r) => setTimeout(r, SETTLE_MS));
+    const next = await again();
+    if (!next) return d;
+    d = next;
+  }
+  return d;
+}
+
+/** Clock skew allowed between the Rex server's updated_at and this process. */
+const SKEW_MS = 2000;
+
 /**
  * Wait until any pane in a session, or on the whole server, reports one of the states.
  * Only status reports that arrive during the wait count, unless includeCurrent is set.
  */
-export async function waitForAny(svc: RexService, scope: { server: string; session?: string }, opts: WaitAnyOptions): Promise<WaitResult> {
+export async function waitForAny(svc: RexService, scope: { server: string; session?: string }, opts: WaitAnyOptions): Promise<WaitAnyResult> {
   const states = opts.states?.length ? opts.states : DEFAULT_WAIT_STATES;
   const timeoutMs = clampSeconds(opts.timeoutSeconds, opts.maxSeconds) * 1000;
-  const lines = Math.max(0, Math.min(opts.lines ?? 20, 500));
+  const lines = opts.lines === undefined ? undefined : Math.max(0, Math.min(opts.lines, 500));
   const ignore = opts.ignore ?? [];
   const ignored = (blockId: string) => ignore.some((ref) => matchById(blockId, ref));
   const conn = await svc.pool.get(scope.server);
@@ -259,7 +306,7 @@ export async function waitForAny(svc: RexService, scope: { server: string; sessi
       if (onlySession && e.sessionId !== onlySession) return;
       if (ignored(e.blockId)) return;
       // Status reports wake every wait. A process change matters only for a pane that rex-mcp launched a command in.
-      if (e.name === "program_status_changed" || (e.name === "process_changed" && svc.launchOf(e.blockId))) {
+      if (e.name === "program_status_changed" || e.name === "program_status_removed" || (e.name === "process_changed" && svc.launchOf(e.blockId))) {
         queue.set(e.blockId, { sessionId: e.sessionId, blockId: e.blockId });
         waker.poke();
       }
@@ -271,7 +318,7 @@ export async function waitForAny(svc: RexService, scope: { server: string; sessi
     if (onlySession) await sub.call("session.attach", { session_id: onlySession });
     else await sub.call("session.attach_all", { event_scope: "all" });
 
-    const result = async (outcome: WaitOutcome, view: SessionView, d: { info: PaneInfo; tab?: number; tabLabel?: string }) => {
+    const result = async (outcome: WaitOutcome, view: SessionView, d: { info: PaneInfo; tab?: number; tabLabel?: string }): Promise<WaitResult> => {
       const where = `${view.label ?? shortId(view.session_id ?? "")} tab ${d.tab ?? "?"} pane ${d.info.pane}`;
       const summary = outcome === "launch_ended" ? `${where}: the launched command is no longer running` : `${where} is ${outcome === "already" ? "already" : "now"} ${d.info.state}`;
       return addTail(svc, conn, view.session_id!, d.info.block_id, lines, {
@@ -282,27 +329,43 @@ export async function waitForAny(svc: RexService, scope: { server: string; sessi
         target: paneTarget(scope.server, view, d),
       });
     };
+    const combine = (found: WaitResult[]): WaitAnyResult => {
+      const first = found[0]!;
+      if (found.length === 1) return first;
+      for (const f of found) f.waited_seconds = elapsed(start);
+      return { ...first, summary: `${found.length} panes: ${found.map((f) => f.summary).join("; ")}`, panes: found };
+    };
 
     if (opts.includeCurrent) {
       const [ov] = await svc.overview({ server: scope.server, session: scope.session, activityOnly: true });
       if (ov && !ov.online) throw new Error(`server "${scope.server}" is offline: ${ov.error ?? "unknown error"}`);
+      const found: WaitResult[] = [];
       for (const s of ov?.sessions ?? []) {
+        let view: SessionView | undefined;
         for (const t of s.tabs) {
           for (const p of t.panes) {
             if (ignored(p.block_id) || !states.includes(p.state)) continue;
-            const view = await conn.call<SessionView>("session.view", { session_id: s.session_id });
-            return result("already", view, { info: p, tab: t.tab, tabLabel: t.label });
+            view ??= await conn.call<SessionView>("session.view", { session_id: s.session_id });
+            found.push(await result("already", view, { info: p, tab: t.tab, tabLabel: t.label }));
           }
         }
       }
+      if (found.length) return combine(found);
     }
 
     const timers = new Set<NodeJS.Timeout>();
+    const found = new Map<string, WaitResult>();
+    // A pane already in a wanted state counts only for a report newer than the wait, so that a
+    // background job's report on a pane that was done before does not end the wait.
+    const fresh = (info: PaneInfo) => !info.updated_at || Date.parse(info.updated_at) >= start - SKEW_MS;
     try {
       const deadline = start + timeoutMs;
+      let gatherUntil: number | undefined;
       for (;;) {
-        const left = deadline - Date.now();
+        const end = gatherUntil ?? deadline;
+        const left = end - Date.now();
         if (left <= 0) {
+          if (found.size) return combine([...found.values()]);
           return {
             outcome: "timeout",
             summary: `no pane reported ${states.join(", ")} in ${Math.round(timeoutMs / 1000)} s`,
@@ -312,7 +375,10 @@ export async function waitForAny(svc: RexService, scope: { server: string; sessi
         }
         await waker.sleep(left, opts.signal);
         if (opts.signal?.aborted) throw new Error("the wait was cancelled");
-        if (lost) throw new Error(`lost the event stream from server "${scope.server}": ${errText(lost)}`);
+        if (lost) {
+          if (found.size) return combine([...found.values()]);
+          throw new Error(`lost the event stream from server "${scope.server}": ${errText(lost)}`);
+        }
         waker.take();
         const batch = [...queue.values()];
         queue.clear();
@@ -323,21 +389,25 @@ export async function waitForAny(svc: RexService, scope: { server: string; sessi
           } catch {
             continue;
           }
-          const d = await svc.describePane(conn, view, blockId);
+          const d = await settle(await svc.describePane(conn, view, blockId), () => svc.describePane(conn, view, blockId));
           if (!d) continue;
-          if (states.includes(d.info.state)) return result("changed", view, d);
-          if (d.info.attention === "launch_ended") return result("launch_ended", view, d);
-          // A launched command that ends during its grace period sends no later event: look again after it.
-          const grace = svc.launchGraceLeft(blockId);
-          if (grace > 0) {
-            const t = setTimeout(() => {
-              timers.delete(t);
-              queue.set(blockId, { sessionId, blockId });
-              waker.poke();
-            }, grace + 50);
-            timers.add(t);
+          if (states.includes(d.info.state) && fresh(d.info)) found.set(blockId, await result("changed", view, d));
+          else if (d.info.attention === "launch_ended") found.set(blockId, await result("launch_ended", view, d));
+          else {
+            found.delete(blockId);
+            // A launched command that ends during its grace period sends no later event: look again after it.
+            const grace = svc.launchGraceLeft(blockId);
+            if (grace > 0) {
+              const t = setTimeout(() => {
+                timers.delete(t);
+                queue.set(blockId, { sessionId, blockId });
+                waker.poke();
+              }, grace + 50);
+              timers.add(t);
+            }
           }
         }
+        if (found.size && gatherUntil === undefined) gatherUntil = Math.min(deadline, Date.now() + WAIT_ANY_GATHER_MS);
       }
     } finally {
       for (const t of timers) clearTimeout(t);
