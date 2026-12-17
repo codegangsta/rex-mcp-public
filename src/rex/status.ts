@@ -193,12 +193,9 @@ export function rollup(records: StatusRecord[]): PaneStatus | undefined {
     take(root, "root");
     // A turn that Claude Code says ended, before the hook's own report arrived.
     if (turn?.state === "working") out.pending = true;
+    // Only the root's own text. A child's text is not the program's answer: Pi's "pi-prompt"
+    // child holds the user's prompt, and Pi reports no answer at all.
     if (root.msg) out.message = root.msg;
-    else {
-      // Programs such as Pi put their text on a child record.
-      const child = latest(children.filter((r) => r.state === root.state && r.msg));
-      if (child?.msg) out.message = child.msg;
-    }
     return out;
   }
 

@@ -130,12 +130,14 @@ describe("rollup without the hook", () => {
     expect(st.hook).toBeUndefined();
   });
 
-  it("Pi: root done, its text on a child record", () => {
+  it("Pi: root done, the prompt on a child record is not shown as its answer", () => {
     const st = rollup([
       { state: "done", app: "pi", updated_at: at(19) },
       { id: "pi-prompt", state: "done", app: "pi", msg: "One thing I've been wanting", updated_at: at(18) },
     ])!;
-    expect(st).toMatchObject({ state: "done", app: "pi", message: "One thing I've been wanting" });
+    expect(st).toMatchObject({ state: "done", app: "pi" });
+    expect(st.message).toBeUndefined();
+    expect(st.response).toBeUndefined();
     expect(st.background).toBeUndefined();
   });
 

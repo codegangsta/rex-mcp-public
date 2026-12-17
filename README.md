@@ -128,7 +128,7 @@ Add it to `~/.claude/settings.json` (it needs Node 22 or later on `PATH`; it doe
 
 ```json
 "hooks": {
-  "UserPromptSubmit": [{ "hooks": [{ "type": "command", "async": true, "command": "[ -n \"$REX_BLOCK\" ] && /path/to/rex-mcp/hooks/claude-rex-status.mjs 2>/dev/null; exit 0" }] }],
+  "UserPromptSubmit": [{ "hooks": [{ "type": "command", "async": true, "timeout": 10, "command": "[ -n \"$REX_BLOCK\" ] && /path/to/rex-mcp/hooks/claude-rex-status.mjs 2>/dev/null; exit 0" }] }],
   "PreToolUse":       [{ "hooks": [{ "type": "command", "async": true, "command": "…the same…" }] }],
   "Stop":             [{ "hooks": [{ "type": "command", "async": true, "command": "…the same…" }] }],
   "StopFailure":      [{ "hooks": [{ "type": "command", "async": true, "command": "…the same…" }] }],

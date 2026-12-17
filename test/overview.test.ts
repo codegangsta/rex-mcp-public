@@ -176,7 +176,9 @@ describe("waits", () => {
     fake.setStatus(ask.block_id, { id: "turn", state: "done", app: "claude-code", msg: "Picked␤Postgres" });
     fake.setStatus(ask.block_id, { state: "done", app: "claude-code" });
     const r = await p;
-    expect(r).toMatchObject({ outcome: "changed", state: "done", response: "Picked\nPostgres" });
+    // "already" when the report lands between the wait's subscribe and its first look.
+    expect(["changed", "already"]).toContain(r.outcome);
+    expect(r).toMatchObject({ state: "done", response: "Picked\nPostgres" });
     expect(r.tail).toBeUndefined();
   });
 
